@@ -1,0 +1,52 @@
+name: Verify iOS Build (Unsigned)
+
+on:
+  push:
+    branches:
+      - 'ci/verify-*'
+
+jobs:
+  build:
+    name: Build iOS App (Unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Select Xcode 26+
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
+          echo "Selecting $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Provide placeholder AnalyticsSecrets.swift
+        run: cp ios/AnalyticsSecrets.example.swift ios/loveaceios/AnalyticsSecrets.swift
+
+      - name: Resolve Swift packages
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project "loveaceios.xcodeproj" \
+            -scheme "loveaceios" \
+            -resolvePackageDependencies \
+            -onlyUsePackageVersionsFromResolvedFile
+
+      - name: Build iOS app (Release, unsigned)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "loveaceios.xcodeproj" \
+            -scheme "loveaceios" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee /tmp/xcodebuild.log
+          echo "=== Warnings mentioning ElectricityView ==="
+          grep -n "ElectricityView" /tmp/xcodebuild.log || echo "None"
