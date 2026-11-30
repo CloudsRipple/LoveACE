@@ -1,4 +1,4 @@
-name: Verify iOS Build (Unsigned)
+name: Verify iOS Electricity UI (Simulator)
 
 on:
   push:
@@ -6,47 +6,136 @@ on:
       - 'ci/verify-*'
 
 jobs:
-  build:
-    name: Build iOS App (Unsigned)
+  sim-ui-verify:
+    name: iOS Simulator UI Verify (Before vs After)
     runs-on: macos-15-intel
     timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for before/after comparison)
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Select Xcode 26+
+      - name: Select Xcode 26+ & verify Simulator runtime
         run: |
           ls -d /Applications/Xcode*.app
           XCODE_APP=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
           echo "Selecting $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
 
-      - name: Provide placeholder AnalyticsSecrets.swift
-        run: cp ios/AnalyticsSecrets.example.swift ios/loveaceios/AnalyticsSecrets.swift
-
-      - name: Resolve Swift packages
-        working-directory: ios
+      - name: Install xcodegen
         run: |
-          xcodebuild \
-            -project "loveaceios.xcodeproj" \
-            -scheme "loveaceios" \
-            -resolvePackageDependencies \
-            -onlyUsePackageVersionsFromResolvedFile
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
 
-      - name: Build iOS app (Release, unsigned)
-        working-directory: ios
+      - name: Boot available iPhone Simulator
+        id: sim
         run: |
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          candidates.sort()
+          if not candidates:
+              raise SystemExit("No available iPhone simulator found")
+          print(candidates[-1][2])
+          PY
+          )
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+          echo "Booting simulator UDID: $SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+      - name: Run BEFORE-fix Simulator UI test (reproduce bug on parent commit)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/elec_sim_shots /tmp/sim_results
+          FIX_COMMIT=$(git log -n 1 --format=%H -- ios/loveaceios/View/ElectricityView.swift)
+          BEFORE_COMMIT="${FIX_COMMIT}^"
+          echo "Before commit: $BEFORE_COMMIT | Fix commit: $FIX_COMMIT"
+
+          WORKDIR=/tmp/verify_before
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR/App" "$WORKDIR/UITests"
+          git show "${BEFORE_COMMIT}:ios/loveaceios/View/ElectricityView.swift" > "$WORKDIR/App/ElectricityView.swift"
+          cp ios/loveaceios/ViewModel/ElectricityViewModel.swift "$WORKDIR/App/ElectricityViewModel.swift"
+          cp .github/ios-sim-verify/MockSupport.swift "$WORKDIR/App/MockSupport.swift"
+          cp .github/ios-sim-verify/VerifyHarnessUITests.swift "$WORKDIR/UITests/VerifyHarnessUITests.swift"
+          cp .github/ios-sim-verify/project.yml "$WORKDIR/project.yml"
+
+          cd "$WORKDIR"
+          xcodegen generate
           set -o pipefail
-          xcodebuild \
-            -project "loveaceios.xcodeproj" \
-            -scheme "loveaceios" \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
+          xcodebuild test \
+            -project VerifyHarness.xcodeproj \
+            -scheme VerifyHarness \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -only-testing:VerifyHarnessUITests/VerifyHarnessUITests/testBeforeFix_iPhoneMoreNestedFlow \
+            -resultBundlePath /tmp/sim_results/before.xcresult \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build | tee /tmp/xcodebuild.log
-          echo "=== Warnings mentioning ElectricityView ==="
-          grep -n "ElectricityView" /tmp/xcodebuild.log || echo "None"
+            | tee /tmp/sim_results/before_test.log
+
+      - name: Run AFTER-fix Simulator UI tests (iPhone nested + iPad sidebar)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          WORKDIR=/tmp/verify_after
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR/App" "$WORKDIR/UITests"
+          cp ios/loveaceios/View/ElectricityView.swift "$WORKDIR/App/ElectricityView.swift"
+          cp ios/loveaceios/ViewModel/ElectricityViewModel.swift "$WORKDIR/App/ElectricityViewModel.swift"
+          cp .github/ios-sim-verify/MockSupport.swift "$WORKDIR/App/MockSupport.swift"
+          cp .github/ios-sim-verify/VerifyHarnessUITests.swift "$WORKDIR/UITests/VerifyHarnessUITests.swift"
+          cp .github/ios-sim-verify/project.yml "$WORKDIR/project.yml"
+
+          cd "$WORKDIR"
+          xcodegen generate
+          set -o pipefail
+          xcodebuild test \
+            -project VerifyHarness.xcodeproj \
+            -scheme VerifyHarness \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -only-testing:VerifyHarnessUITests/VerifyHarnessUITests/testAfterFix_iPhoneMoreNestedFlow \
+            -only-testing:VerifyHarnessUITests/VerifyHarnessUITests/testAfterFix_SidebarUnnestedFlow \
+            -resultBundlePath /tmp/sim_results/after.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee /tmp/sim_results/after_test.log
+
+      - name: Export screenshots from xcresult bundles
+        if: always()
+        run: |
+          mkdir -p /tmp/sim_artifacts/screenshots
+          cp /tmp/elec_sim_shots/*.png /tmp/sim_artifacts/screenshots/ 2>/dev/null || true
+          for tag in before after; do
+            BUNDLE="/tmp/sim_results/${tag}.xcresult"
+            if [ -d "$BUNDLE" ]; then
+              mkdir -p "/tmp/sim_artifacts/xcresult_${tag}"
+              xcrun xcresulttool export attachments --path "$BUNDLE" --output-path "/tmp/sim_artifacts/xcresult_${tag}" || true
+            fi
+          done
+          cp /tmp/sim_results/*_test.log /tmp/sim_artifacts/ 2>/dev/null || true
+          echo "=== Collected artifacts ==="
+          find /tmp/sim_artifacts -maxdepth 3 -ls
+
+      - name: Upload Simulator screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sim-electricity-verify
+          path: /tmp/sim_artifacts
+          retention-days: 7
